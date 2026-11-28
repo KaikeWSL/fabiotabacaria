@@ -4,6 +4,7 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import dotenv from 'dotenv';
 import Database from './database.js';
+import { ensureFinanceSchema, registerFinanceRoutes, LOCAL } from './financeiro.js';
 
 // Configurar timezone do Node.js para Brasília
 process.env.TZ = 'America/Sao_Paulo';
@@ -100,6 +101,7 @@ async function initializeDatabase() {
         try {
             await db.connect();
             console.log('✅ Banco conectado com sucesso');
+            await ensureFinanceSchema(db);
             return;
         } catch (error) {
             retries--;
@@ -247,7 +249,7 @@ app.get('/api/produtos', async (req, res) => {
             ...produto,
             preco_custo: parseFloat(produto.preco_custo),
             preco_venda: parseFloat(produto.preco_venda),
-            preco_fiado: parseFloat(produto.preco_fiado),
+            preco_fiado: parseFloat(produto.preco_venda), // fiado = preço de venda
             is_favorito: produto.is_favorito
         }));
 
@@ -259,7 +261,9 @@ app.get('/api/produtos', async (req, res) => {
     }
 });
 
-app.get('/api/produtos/:id', async (req, res) => {
+app.get('/api/produtos/:id', async (req, res, next) => {
+    // Deixa passar rotas como /api/produtos/favoritos
+    if (!/^\d+$/.test(req.params.id)) return next();
     try {
         const { id } = req.params;
         const result = await db.query(`
@@ -276,7 +280,7 @@ app.get('/api/produtos/:id', async (req, res) => {
         const produto = result.rows[0];
         produto.preco_custo = parseFloat(produto.preco_custo);
         produto.preco_venda = parseFloat(produto.preco_venda);
-        produto.preco_fiado = parseFloat(produto.preco_fiado);
+        produto.preco_fiado = produto.preco_venda;
 
         res.json(produto);
     } catch (error) {
@@ -298,11 +302,12 @@ app.post('/api/produtos', async (req, res) => {
 
         console.log('✅ Dados validados, inserindo produto...');
 
+        // Fiado usa o mesmo preço de venda
         const result = await db.query(`
             INSERT INTO produtos (nome, preco_custo, preco_venda, preco_fiado, quantidade_estoque, estoque_minimo)
-            VALUES ($1, $2, $3, $4, $5, $6)
+            VALUES ($1, $2, $3, $3, $4, $5)
             RETURNING id
-        `, [nome, preco_custo, preco_venda, preco_fiado, quantidade_estoque, estoque_minimo]);
+        `, [nome, preco_custo || 0, preco_venda || 0, quantidade_estoque || 0, estoque_minimo || 0]);
 
         console.log('✅ Produto criado com ID:', result.rows[0].id);
 
@@ -327,10 +332,10 @@ app.put('/api/produtos/:id', async (req, res) => {
 
         const result = await db.query(`
             UPDATE produtos 
-            SET nome = $1, preco_custo = $2, preco_venda = $3, preco_fiado = $4, 
-                quantidade_estoque = $5, estoque_minimo = $6
-            WHERE id = $7
-        `, [nome, preco_custo, preco_venda, preco_fiado, quantidade_estoque, estoque_minimo, id]);
+            SET nome = $1, preco_custo = $2, preco_venda = $3, preco_fiado = $3, 
+                quantidade_estoque = $4, estoque_minimo = $5
+            WHERE id = $6
+        `, [nome, preco_custo || 0, preco_venda || 0, quantidade_estoque || 0, estoque_minimo || 0, id]);
 
         if (result.rowCount === 0) {
             return res.status(404).json({ error: 'Produto não encontrado' });
@@ -578,160 +583,187 @@ app.put('/api/clientes/:id', async (req, res) => {
     }
 });
 
-// Vendas com otimização de transação
+// Vendas (grava custo de cada item, valor original e forma de pagamento)
+const FORMAS_PAGAMENTO = ['dinheiro', 'pix', 'cartao', 'fiado'];
+
 app.post('/api/vendas', async (req, res) => {
     const client = await db.getClient();
     
     try {
-        await client.query('BEGIN');
-        
-        const { cliente_id, total, is_fiado, pago, itens } = req.body;
+        const { cliente_id, is_fiado, itens } = req.body || {};
+        const fiado = !!is_fiado;
 
-        // Validar estoque antes de processar
-        for (const item of itens) {
-            const estoqueCheck = await client.query(`
-                SELECT quantidade_estoque FROM produtos WHERE id = $1
-            `, [item.produto_id]);
-            
-            if (estoqueCheck.rows.length === 0) {
-                throw new Error(`Produto ${item.produto_id} não encontrado`);
-            }
-            
-            if (estoqueCheck.rows[0].quantidade_estoque < item.quantidade) {
-                throw new Error(`Estoque insuficiente para o produto ${item.produto_id}`);
-            }
+        if (!Array.isArray(itens) || itens.length === 0) {
+            return res.status(400).json({ error: 'A venda precisa ter pelo menos um produto' });
+        }
+        if (fiado && !cliente_id) {
+            return res.status(400).json({ error: 'Venda fiado precisa de um cliente' });
         }
 
-        // Criar venda
+        let forma = String(req.body.forma_pagamento || '').toLowerCase();
+        if (fiado) forma = 'fiado';
+        if (!FORMAS_PAGAMENTO.includes(forma) || (forma === 'fiado' && !fiado)) forma = 'dinheiro';
+
+        await client.query('BEGIN');
+
+        // Validar estoque e pegar o custo atual de cada produto (trava as linhas)
+        const custos = new Map();
+        const nomes = new Map();
+        const qtdPorProduto = new Map();
+        for (const item of itens) {
+            const pid = parseInt(item.produto_id);
+            const qtd = parseInt(item.quantidade);
+            if (!pid || !(qtd > 0)) throw new Error('Item da venda inválido');
+            qtdPorProduto.set(pid, (qtdPorProduto.get(pid) || 0) + qtd);
+        }
+        for (const [pid, qtd] of qtdPorProduto) {
+            const r = await client.query(
+                'SELECT nome, quantidade_estoque, preco_custo FROM produtos WHERE id = $1 FOR UPDATE', [pid]);
+            if (r.rows.length === 0) throw new Error(`Produto ${pid} não encontrado`);
+            if (r.rows[0].quantidade_estoque < qtd) {
+                throw new Error(`Estoque insuficiente para "${r.rows[0].nome}" (tem ${r.rows[0].quantidade_estoque})`);
+            }
+            custos.set(pid, parseFloat(r.rows[0].preco_custo) || 0);
+            nomes.set(pid, r.rows[0].nome);
+        }
+
+        const somaItens = itens.reduce((s, item) =>
+            s + (parseFloat(item.preco_total) || (parseInt(item.quantidade) * parseFloat(item.preco_unitario)) || 0), 0);
+        let total = parseFloat(req.body.total);
+        if (!Number.isFinite(total) || total < 0) total = somaItens;
+        total = Math.round(total * 100) / 100;
+
         const vendaResult = await client.query(`
-            INSERT INTO vendas (cliente_id, total, is_fiado, pago, data_venda)
-            VALUES ($1, $2, $3, $4, CURRENT_TIMESTAMP)
+            INSERT INTO vendas (cliente_id, total, total_original, is_fiado, pago, forma_pagamento, data_venda)
+            VALUES ($1, $2, $2, $3, $4, $5, CURRENT_TIMESTAMP)
             RETURNING id
-        `, [cliente_id, total, is_fiado, pago]);
+        `, [cliente_id || null, total, fiado, !fiado, forma]);
 
         const vendaId = vendaResult.rows[0].id;
 
-        // Batch insert para itens e batch update para estoque
-        const itemsValues = [];
-        const estoqueUpdates = [];
+        const valores = [];
+        const params = [vendaId];
+        itens.forEach((item, i) => {
+            const pid = parseInt(item.produto_id);
+            const qtd = parseInt(item.quantidade);
+            const unit = parseFloat(item.preco_unitario) || 0;
+            const subtotal = parseFloat(item.preco_total) || qtd * unit;
+            const b = 2 + i * 5;
+            valores.push(`($1, $${b}, $${b + 1}, $${b + 2}, $${b + 3}, $${b + 4})`);
+            params.push(pid, qtd, unit, subtotal, custos.get(pid) || 0);
+        });
+        await client.query(`
+            INSERT INTO itens_venda (venda_id, produto_id, quantidade, preco_unitario, subtotal, custo_unitario)
+            VALUES ${valores.join(', ')}
+        `, params);
 
-        for (let i = 0; i < itens.length; i++) {
-            const item = itens[i];
-            const subtotal = item.preco_total || (item.quantidade * item.preco_unitario);
-            
-            itemsValues.push(`($1, $${2 + i * 4}, $${3 + i * 4}, $${4 + i * 4}, $${5 + i * 4})`);
-            estoqueUpdates.push(client.query(`
-                UPDATE produtos 
-                SET quantidade_estoque = quantidade_estoque - $1
-                WHERE id = $2
-            `, [item.quantidade, item.produto_id]));
+        for (const [pid, qtd] of qtdPorProduto) {
+            await client.query(
+                'UPDATE produtos SET quantidade_estoque = quantidade_estoque - $1 WHERE id = $2', [qtd, pid]);
         }
-
-        // Inserir todos os itens de uma vez
-        if (itemsValues.length > 0) {
-            const itemsQuery = `
-                INSERT INTO itens_venda (venda_id, produto_id, quantidade, preco_unitario, subtotal)
-                VALUES ${itemsValues.join(', ')}
-            `;
-            
-            const itemsParams = [vendaId];
-            itens.forEach(item => {
-                const subtotal = item.preco_total || (item.quantidade * item.preco_unitario);
-                itemsParams.push(item.produto_id, item.quantidade, item.preco_unitario, subtotal);
-            });
-            
-            await client.query(itemsQuery, itemsParams);
-        }
-
-        // Executar updates de estoque em paralelo
-        await Promise.all(estoqueUpdates);
 
         await client.query('COMMIT');
 
-        // Limpar cache
-        cache.delete('dashboard');
-        cache.delete('produtos');
-        cache.delete('fiados');
+        cache.clear();
+
+        const custoTotal = itens.reduce((s, item) =>
+            s + (custos.get(parseInt(item.produto_id)) || 0) * parseInt(item.quantidade), 0);
 
         res.json({
             id: vendaId,
+            total,
+            forma_pagamento: forma,
+            lucro: Math.round((total - custoTotal) * 100) / 100,
             message: 'Venda realizada com sucesso'
         });
 
     } catch (error) {
-        await client.query('ROLLBACK');
+        await client.query('ROLLBACK').catch(() => {});
         console.error('Erro ao criar venda:', error);
-        res.status(500).json({ error: error.message || 'Erro ao processar venda' });
+        res.status(400).json({ error: error.message || 'Erro ao processar venda' });
     } finally {
         client.release();
     }
 });
 
-// Histórico de vendas
+// Histórico de vendas (filtros por período, data específica ou intervalo)
 app.get('/api/vendas/historico', async (req, res) => {
     try {
-        const { periodo = 'hoje', status = 'todos' } = req.query;
-        
-        let whereClause = '1=1';
-        let params = [];
-        
-        // Filtro por período
-        switch (periodo) {
-            case 'hoje':
-                whereClause += ' AND DATE(v.data_venda) = CURRENT_DATE';
-                break;
-            case 'ontem':
-                whereClause += ' AND DATE(v.data_venda) = CURRENT_DATE - INTERVAL \'1 day\'';
-                break;
-            case 'semana':
-                whereClause += ' AND v.data_venda >= DATE_TRUNC(\'week\', CURRENT_DATE)';
-                break;
-            case 'mes':
-                whereClause += ' AND EXTRACT(MONTH FROM v.data_venda) = EXTRACT(MONTH FROM CURRENT_DATE) AND EXTRACT(YEAR FROM v.data_venda) = EXTRACT(YEAR FROM CURRENT_DATE)';
-                break;
-            case 'todos':
-                // Sem filtro adicional
-                break;
-        }
-        
-        // Filtro por status
-        if (status !== 'todos') {
-            if (status === 'pago') {
-                whereClause += ' AND (v.is_fiado = false OR (v.is_fiado = true AND v.pago = true))';
-            } else if (status === 'fiado') {
-                whereClause += ' AND v.is_fiado = true AND v.pago = false';
+        const { periodo = 'hoje', status = 'todos', inicio, fim, data, forma, busca } = req.query;
+        const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+        const DL = LOCAL('v.data_venda');
+        const HOJE = `(now() AT TIME ZONE 'America/Sao_Paulo')::date`;
+
+        const conds = ['1=1'];
+        const params = [];
+        const add = (sql, val) => { params.push(val); conds.push(sql.replace('?', `$${params.length}`)); };
+
+        if (DATE_RE.test(data || '')) {
+            add(`${DL}::date = ?::date`, data);
+        } else if (DATE_RE.test(inicio || '') && DATE_RE.test(fim || '')) {
+            add(`${DL} >= ?::date`, inicio);
+            add(`${DL} < (?::date + 1)`, fim);
+        } else {
+            switch (periodo) {
+                case 'hoje': conds.push(`${DL}::date = ${HOJE}`); break;
+                case 'ontem': conds.push(`${DL}::date = ${HOJE} - 1`); break;
+                case 'semana': conds.push(`${DL} >= date_trunc('week', ${HOJE})`); break;
+                case 'mes': conds.push(`${DL} >= date_trunc('month', ${HOJE})`); break;
+                case 'todos': default: break;
             }
         }
-        
+
+        if (status === 'pago') conds.push('(v.is_fiado = false OR v.pago = true)');
+        else if (status === 'fiado') conds.push('v.is_fiado = true AND v.pago = false');
+
+        if (forma && ['dinheiro', 'pix', 'cartao', 'fiado'].includes(forma)) {
+            add(`COALESCE(v.forma_pagamento, CASE WHEN v.is_fiado THEN 'fiado' ELSE 'dinheiro' END) = ?`, forma);
+        }
+        if (busca && String(busca).trim()) {
+            add(`(c.nome ILIKE ? OR EXISTS (SELECT 1 FROM itens_venda i2 JOIN produtos p2 ON p2.id = i2.produto_id
+                   WHERE i2.venda_id = v.id AND p2.nome ILIKE $${params.length + 1}))`, `%${String(busca).trim()}%`);
+        }
+
         const query = `
             SELECT 
                 v.id,
                 v.total,
+                COALESCE(v.total_original, v.total) AS total_original,
                 v.is_fiado,
                 v.pago,
                 v.data_venda,
-                c.nome as cliente_nome,
+                to_char(${DL}, 'YYYY-MM-DD"T"HH24:MI:SS') AS data_local,
+                COALESCE(v.forma_pagamento, CASE WHEN v.is_fiado THEN 'fiado' ELSE 'dinheiro' END) AS forma_pagamento,
+                COALESCE(c.nome, 'Balcão') AS cliente_nome,
                 COUNT(iv.id) as total_itens,
-                ARRAY_AGG(
-                    json_build_object(
-                        'produto_nome', p.nome,
-                        'quantidade', iv.quantidade,
-                        'preco_unitario', iv.preco_unitario,
-                        'subtotal', iv.subtotal
-                    )
+                COALESCE(SUM(iv.quantidade * COALESCE(iv.custo_unitario, 0)), 0) AS custo,
+                COALESCE(
+                    json_agg(
+                        json_build_object(
+                            'produto_nome', COALESCE(p.nome, 'Produto removido'),
+                            'quantidade', iv.quantidade,
+                            'preco_unitario', iv.preco_unitario,
+                            'subtotal', iv.subtotal
+                        )
+                    ) FILTER (WHERE iv.id IS NOT NULL), '[]'
                 ) as itens
             FROM vendas v
-            JOIN clientes c ON v.cliente_id = c.id
+            LEFT JOIN clientes c ON v.cliente_id = c.id
             LEFT JOIN itens_venda iv ON v.id = iv.venda_id
             LEFT JOIN produtos p ON iv.produto_id = p.id
-            WHERE ${whereClause}
-            GROUP BY v.id, v.total, v.is_fiado, v.pago, v.data_venda, c.nome
+            WHERE ${conds.join(' AND ')}
+            GROUP BY v.id, c.nome
             ORDER BY v.data_venda DESC
-            LIMIT 50
+            LIMIT 1000
         `;
         
         const result = await db.query(query, params);
-        res.json(result.rows);
+        res.json(result.rows.map(r => ({
+            ...r,
+            total_original: parseFloat(r.total_original),
+            custo: parseFloat(r.custo),
+            lucro: Math.round((parseFloat(r.total_original) - parseFloat(r.custo)) * 100) / 100
+        })));
         
     } catch (error) {
         console.error('Erro ao buscar histórico de vendas:', error);
@@ -817,263 +849,171 @@ app.get('/api/fiados/cliente/:id', async (req, res) => {
     }
 });
 
-// Pagamento individual otimizado
-app.post('/api/fiados/pay/:vendaId', async (req, res) => {
-    try {
-        const { vendaId } = req.params;
-        console.log('💰 Quitando venda:', vendaId);
+// ===== PAGAMENTOS DE FIADO =====
+// Cada recebimento é gravado em pagamentos_fiado (é isso que entra no lucro do dia).
+// O campo vendas.total continua sendo o SALDO devedor da venda.
+function formaRecebimento(body) {
+    const f = String(body?.forma_pagamento || 'dinheiro').toLowerCase();
+    return ['dinheiro', 'pix', 'cartao'].includes(f) ? f : 'dinheiro';
+}
 
-        const result = await db.query(`
-            UPDATE vendas 
-            SET pago = true
-            WHERE id = $1 AND is_fiado = true AND pago = false
-            RETURNING id, total
-        `, [vendaId]);
-
-        if (result.rowCount === 0) {
-            return res.status(404).json({ error: 'Venda não encontrada ou já paga' });
-        }
-
-        // Limpar cache
-        cache.delete('fiados');
-        cache.delete('dashboard');
-
-        res.json({
-            success: true,
-            message: 'Pagamento registrado com sucesso',
-            venda_quitada: result.rows[0]
-        });
-    } catch (error) {
-        console.error('❌ Erro ao registrar pagamento:', error);
-        res.status(500).json({ 
-            error: 'Erro ao processar pagamento',
-            details: error.message
-        });
-    }
-});
-
-// Pagamento parcial otimizado
-app.post('/api/fiados/pay-partial/:vendaId', async (req, res) => {
-    try {
-        const { vendaId } = req.params;
-        const { amount } = req.body;
-
-        if (!amount || amount <= 0) {
-            return res.status(400).json({ error: 'Valor de pagamento inválido' });
-        }
-
-        // Query com RETURNING para evitar múltiplas queries
-        const checkResult = await db.query(`
-            SELECT id, total, pago FROM vendas 
-            WHERE id = $1 AND is_fiado = true
-        `, [vendaId]);
-
-        if (checkResult.rows.length === 0) {
-            return res.status(404).json({ error: 'Venda não encontrada' });
-        }
-
-        if (checkResult.rows[0].pago) {
-            return res.status(400).json({ error: 'Venda já está paga' });
-        }
-
-        const vendaTotal = parseFloat(checkResult.rows[0].total);
-        const valorPagamento = parseFloat(amount);
-
-        if (valorPagamento > vendaTotal) {
-            return res.status(400).json({ error: 'Valor do pagamento não pode ser maior que o total da venda' });
-        }
-
-        let result;
-        if (valorPagamento === vendaTotal) {
-            // Pagamento total
-            result = await db.query(`
-                UPDATE vendas 
-                SET pago = true
-                WHERE id = $1
-                RETURNING id, total
-            `, [vendaId]);
-
-            // Limpar cache
-            cache.delete('fiados');
-            cache.delete('dashboard');
-
-            res.json({
-                success: true,
-                message: 'Pagamento total registrado com sucesso',
-                venda_quitada: result.rows[0],
-                tipo_pagamento: 'total'
-            });
+// Aplica um valor sobre as vendas em aberto (mais antigas primeiro) dentro de uma transação
+async function aplicarPagamento(client, vendas, valor, forma, observacao) {
+    let restante = Math.round(valor * 100) / 100;
+    const quitadas = [];
+    const atualizadas = [];
+    for (const venda of vendas) {
+        if (restante <= 0.004) break;
+        const saldo = parseFloat(venda.total);
+        if (saldo <= 0) continue;
+        const pago = Math.min(saldo, restante);
+        const novoSaldo = Math.round((saldo - pago) * 100) / 100;
+        await client.query(`
+            INSERT INTO pagamentos_fiado (venda_id, cliente_id, valor_pagamento, data_pagamento, forma_pagamento, observacao)
+            VALUES ($1, $2, $3, CURRENT_TIMESTAMP, $4, $5)`,
+            [venda.id, venda.cliente_id, pago, forma, observacao]);
+        if (novoSaldo <= 0.004) {
+            await client.query(`UPDATE vendas SET pago = true, data_pagamento = CURRENT_TIMESTAMP WHERE id = $1`, [venda.id]);
+            quitadas.push({ id: venda.id, valor_original: saldo, valor_pago: pago });
         } else {
-            // Pagamento parcial
-            const novoTotal = vendaTotal - valorPagamento;
-            result = await db.query(`
-                UPDATE vendas 
-                SET total = $1
-                WHERE id = $2
-                RETURNING id, total
-            `, [novoTotal, vendaId]);
-
-            // Limpar cache
-            cache.delete('fiados');
-            cache.delete('dashboard');
-
-            res.json({
-                success: true,
-                message: 'Pagamento parcial registrado com sucesso',
-                venda_atualizada: result.rows[0],
-                valor_pago: valorPagamento,
-                saldo_restante: novoTotal,
-                tipo_pagamento: 'parcial'
-            });
+            await client.query(`UPDATE vendas SET total = $1 WHERE id = $2`, [novoSaldo, venda.id]);
+            atualizadas.push({ id: venda.id, valor_original: saldo, valor_pago: pago, novo_total: novoSaldo });
         }
-    } catch (error) {
-        console.error('❌ Erro ao registrar pagamento parcial:', error);
-        res.status(500).json({ 
-            error: 'Erro ao processar pagamento parcial',
-            details: error.message
-        });
+        restante = Math.round((restante - pago) * 100) / 100;
     }
-});
+    return { quitadas, atualizadas };
+}
 
-// Pagamento parcial do cliente otimizado
-app.post('/api/fiados/pay-partial-client/:clienteId', async (req, res) => {
+// Quitar uma venda
+app.post('/api/fiados/pay/:vendaId', async (req, res) => {
     const client = await db.getClient();
-    
     try {
         await client.query('BEGIN');
-        
-        const { clienteId } = req.params;
-        const { amount } = req.body;
-
-        if (!amount || amount <= 0) {
-            return res.status(400).json({ error: 'Valor de pagamento inválido' });
-        }
-
-        // Buscar vendas em aberto ordenadas por data
-        const vendasAbertas = await client.query(`
-            SELECT id, total FROM vendas 
-            WHERE cliente_id = $1 AND is_fiado = true AND pago = false
-            ORDER BY data_venda ASC
-            FOR UPDATE
-        `, [clienteId]);
-
-        if (vendasAbertas.rows.length === 0) {
+        const v = await client.query(`
+            SELECT id, cliente_id, total FROM vendas
+             WHERE id = $1 AND is_fiado = true AND pago = false FOR UPDATE`, [req.params.vendaId]);
+        if (!v.rows.length) {
             await client.query('ROLLBACK');
-            return res.status(404).json({ error: 'Nenhuma venda em aberto encontrada para este cliente' });
+            return res.status(404).json({ error: 'Venda não encontrada ou já paga' });
         }
-
-        const totalDevido = vendasAbertas.rows.reduce((sum, venda) => sum + parseFloat(venda.total), 0);
-        const valorPagamento = parseFloat(amount);
-
-        if (valorPagamento > totalDevido) {
-            await client.query('ROLLBACK');
-            return res.status(400).json({ error: 'Valor do pagamento não pode ser maior que o total devido' });
-        }
-
-        let valorRestante = valorPagamento;
-        const vendasQuitadas = [];
-        const vendasAtualizadas = [];
-
-        // Processar pagamentos em batch
-        const updates = [];
-        
-        for (const venda of vendasAbertas.rows) {
-            const valorVenda = parseFloat(venda.total);
-            
-            if (valorRestante >= valorVenda) {
-                // Quitar completamente
-                updates.push(client.query(`
-                    UPDATE vendas SET pago = true WHERE id = $1
-                `, [venda.id]));
-                
-                vendasQuitadas.push({
-                    id: venda.id,
-                    valor_original: valorVenda,
-                    valor_pago: valorVenda
-                });
-                
-                valorRestante -= valorVenda;
-            } else if (valorRestante > 0) {
-                // Pagamento parcial
-                const novoTotal = valorVenda - valorRestante;
-                updates.push(client.query(`
-                    UPDATE vendas SET total = $1 WHERE id = $2
-                `, [novoTotal, venda.id]));
-                
-                vendasAtualizadas.push({
-                    id: venda.id,
-                    valor_original: valorVenda,
-                    valor_pago: valorRestante,
-                    novo_total: novoTotal
-                });
-                
-                valorRestante = 0;
-            }
-            
-            if (valorRestante === 0) break;
-        }
-
-        // Executar todas as atualizações
-        await Promise.all(updates);
-        
+        await aplicarPagamento(client, v.rows, parseFloat(v.rows[0].total), formaRecebimento(req.body), 'Quitação da venda');
         await client.query('COMMIT');
-
-        // Limpar cache
-        cache.delete('fiados');
-        cache.delete('dashboard');
-
-        res.json({
-            success: true,
-            message: 'Pagamento parcial registrado com sucesso',
-            valor_pago: valorPagamento,
-            vendas_quitadas: vendasQuitadas,
-            vendas_atualizadas: vendasAtualizadas,
-            total_vendas_afetadas: vendasQuitadas.length + vendasAtualizadas.length
-        });
-
+        cache.clear();
+        res.json({ success: true, message: 'Pagamento registrado com sucesso', venda_quitada: v.rows[0] });
     } catch (error) {
-        await client.query('ROLLBACK');
-        console.error('❌ Erro ao registrar pagamento parcial do cliente:', error);
-        res.status(500).json({ 
-            error: 'Erro ao processar pagamento parcial',
-            details: error.message
-        });
+        await client.query('ROLLBACK').catch(() => {});
+        console.error('❌ Erro ao registrar pagamento:', error);
+        res.status(500).json({ error: 'Erro ao processar pagamento', details: error.message });
     } finally {
         client.release();
     }
 });
 
-// Quitar todas as vendas do cliente otimizado
-app.post('/api/fiados/payall/:clienteId', async (req, res) => {
+// Pagamento parcial de uma venda
+app.post('/api/fiados/pay-partial/:vendaId', async (req, res) => {
+    const client = await db.getClient();
     try {
-        const { clienteId } = req.params;
-
-        const result = await db.query(`
-            UPDATE vendas 
-            SET pago = true
-            WHERE cliente_id = $1 AND is_fiado = true AND pago = false
-            RETURNING id, total
-        `, [clienteId]);
-
-        if (result.rowCount === 0) {
-            return res.status(404).json({ error: 'Nenhuma venda encontrada para quitar' });
+        const valor = parseFloat(req.body?.amount);
+        if (!(valor > 0)) return res.status(400).json({ error: 'Valor de pagamento inválido' });
+        await client.query('BEGIN');
+        const v = await client.query(`
+            SELECT id, cliente_id, total, pago FROM vendas WHERE id = $1 AND is_fiado = true FOR UPDATE`,
+            [req.params.vendaId]);
+        if (!v.rows.length) { await client.query('ROLLBACK'); return res.status(404).json({ error: 'Venda não encontrada' }); }
+        if (v.rows[0].pago) { await client.query('ROLLBACK'); return res.status(400).json({ error: 'Venda já está paga' }); }
+        const saldo = parseFloat(v.rows[0].total);
+        if (valor > saldo + 0.004) {
+            await client.query('ROLLBACK');
+            return res.status(400).json({ error: 'Valor do pagamento não pode ser maior que o total da venda' });
         }
-
-        // Limpar cache
-        cache.delete('fiados');
-        cache.delete('dashboard');
-
+        const r = await aplicarPagamento(client, v.rows, valor, formaRecebimento(req.body), 'Pagamento parcial');
+        await client.query('COMMIT');
+        cache.clear();
+        const total = r.quitadas.length > 0;
         res.json({
             success: true,
-            message: `${result.rowCount} venda(s) quitada(s) com sucesso`,
-            vendas_quitadas: result.rows
+            message: total ? 'Pagamento total registrado com sucesso' : 'Pagamento parcial registrado com sucesso',
+            tipo_pagamento: total ? 'total' : 'parcial',
+            valor_pago: valor,
+            saldo_restante: total ? 0 : r.atualizadas[0].novo_total
         });
     } catch (error) {
-        console.error('❌ Erro ao quitar vendas:', error);
-        res.status(500).json({ 
-            error: 'Erro ao processar pagamento',
-            details: error.message
+        await client.query('ROLLBACK').catch(() => {});
+        console.error('❌ Erro ao registrar pagamento parcial:', error);
+        res.status(500).json({ error: 'Erro ao processar pagamento parcial', details: error.message });
+    } finally {
+        client.release();
+    }
+});
+
+// Pagamento parcial do cliente (abate das vendas mais antigas)
+app.post('/api/fiados/pay-partial-client/:clienteId', async (req, res) => {
+    const client = await db.getClient();
+    try {
+        const valor = parseFloat(req.body?.amount);
+        if (!(valor > 0)) return res.status(400).json({ error: 'Valor de pagamento inválido' });
+        await client.query('BEGIN');
+        const vendas = await client.query(`
+            SELECT id, cliente_id, total FROM vendas
+             WHERE cliente_id = $1 AND is_fiado = true AND pago = false
+             ORDER BY data_venda ASC FOR UPDATE`, [req.params.clienteId]);
+        if (!vendas.rows.length) {
+            await client.query('ROLLBACK');
+            return res.status(404).json({ error: 'Nenhuma venda em aberto encontrada para este cliente' });
+        }
+        const devido = vendas.rows.reduce((s, v) => s + parseFloat(v.total), 0);
+        if (valor > devido + 0.004) {
+            await client.query('ROLLBACK');
+            return res.status(400).json({ error: 'Valor do pagamento não pode ser maior que o total devido' });
+        }
+        const r = await aplicarPagamento(client, vendas.rows, valor, formaRecebimento(req.body), 'Pagamento do cliente');
+        await client.query('COMMIT');
+        cache.clear();
+        res.json({
+            success: true,
+            message: 'Pagamento registrado com sucesso',
+            valor_pago: valor,
+            vendas_quitadas: r.quitadas,
+            vendas_atualizadas: r.atualizadas,
+            total_vendas_afetadas: r.quitadas.length + r.atualizadas.length
         });
+    } catch (error) {
+        await client.query('ROLLBACK').catch(() => {});
+        console.error('❌ Erro ao registrar pagamento parcial do cliente:', error);
+        res.status(500).json({ error: 'Erro ao processar pagamento parcial', details: error.message });
+    } finally {
+        client.release();
+    }
+});
+
+// Quitar todas as vendas do cliente
+app.post('/api/fiados/payall/:clienteId', async (req, res) => {
+    const client = await db.getClient();
+    try {
+        await client.query('BEGIN');
+        const vendas = await client.query(`
+            SELECT id, cliente_id, total FROM vendas
+             WHERE cliente_id = $1 AND is_fiado = true AND pago = false
+             ORDER BY data_venda ASC FOR UPDATE`, [req.params.clienteId]);
+        if (!vendas.rows.length) {
+            await client.query('ROLLBACK');
+            return res.status(404).json({ error: 'Nenhuma venda encontrada para quitar' });
+        }
+        const devido = vendas.rows.reduce((s, v) => s + parseFloat(v.total), 0);
+        await aplicarPagamento(client, vendas.rows, devido, formaRecebimento(req.body), 'Quitação total do cliente');
+        await client.query('COMMIT');
+        cache.clear();
+        res.json({
+            success: true,
+            message: `${vendas.rows.length} venda(s) quitada(s) com sucesso`,
+            vendas_quitadas: vendas.rows
+        });
+    } catch (error) {
+        await client.query('ROLLBACK').catch(() => {});
+        console.error('❌ Erro ao quitar vendas:', error);
+        res.status(500).json({ error: 'Erro ao processar pagamento', details: error.message });
+    } finally {
+        client.release();
     }
 });
 
@@ -1153,8 +1093,9 @@ app.post('/api/consumo', async (req, res) => {
             });
         }
 
-        // Iniciar transação
-        await db.query('BEGIN');
+        // Iniciar transação (numa conexão dedicada)
+        const tx = await db.getClient();
+        await tx.query('BEGIN');
 
         try {
             // Inserir consumo
@@ -1166,12 +1107,12 @@ app.post('/api/consumo', async (req, res) => {
                 RETURNING *
             `;
 
-            const consumoResult = await db.query(insertConsumoQuery, [
+            const consumoResult = await tx.query(insertConsumoQuery, [
                 produto_id,
                 produto_nome || produto.nome,
                 quantidade,
-                preco_unitario,
-                total || (quantidade * preco_unitario),
+                parseFloat(produto.preco_custo) || preco_unitario,
+                (parseFloat(produto.preco_custo) || preco_unitario) * quantidade,
                 observacao
             ]);
 
@@ -1183,15 +1124,13 @@ app.post('/api/consumo', async (req, res) => {
                 RETURNING *
             `;
 
-            await db.query(updateEstoqueQuery, [quantidade, produto_id]);
+            await tx.query(updateEstoqueQuery, [quantidade, produto_id]);
 
             // Confirmar transação
-            await db.query('COMMIT');
+            await tx.query('COMMIT');
 
             // Limpar cache relacionado
-            cache.delete('consumo_list');
-            cache.delete('produtos_list');
-            cache.delete('dashboard_data');
+            cache.clear();
 
             console.log(`✅ Consumo criado: ${produto_nome || produto.nome} - Qtd: ${quantidade}`);
 
@@ -1202,8 +1141,10 @@ app.post('/api/consumo', async (req, res) => {
             });
 
         } catch (error) {
-            await db.query('ROLLBACK');
+            await tx.query('ROLLBACK');
             throw error;
+        } finally {
+            tx.release();
         }
 
     } catch (error) {
@@ -1232,8 +1173,9 @@ app.delete('/api/consumo/:id', async (req, res) => {
 
         const consumo = consumoResult.rows[0];
 
-        // Iniciar transação
-        await db.query('BEGIN');
+        // Iniciar transação (numa conexão dedicada)
+        const tx = await db.getClient();
+        await tx.query('BEGIN');
 
         try {
             // Restaurar estoque do produto
@@ -1243,18 +1185,16 @@ app.delete('/api/consumo/:id', async (req, res) => {
                 WHERE id = $2
             `;
 
-            await db.query(updateEstoqueQuery, [consumo.quantidade, consumo.produto_id]);
+            await tx.query(updateEstoqueQuery, [consumo.quantidade, consumo.produto_id]);
 
             // Deletar consumo
-            await db.query('DELETE FROM consumo WHERE id = $1', [id]);
+            await tx.query('DELETE FROM consumo WHERE id = $1', [id]);
 
             // Confirmar transação
-            await db.query('COMMIT');
+            await tx.query('COMMIT');
 
             // Limpar cache relacionado
-            cache.delete('consumo_list');
-            cache.delete('produtos_list');
-            cache.delete('dashboard_data');
+            cache.clear();
 
             console.log(`✅ Consumo deletado: ID ${id}`);
 
@@ -1264,8 +1204,10 @@ app.delete('/api/consumo/:id', async (req, res) => {
             });
 
         } catch (error) {
-            await db.query('ROLLBACK');
+            await tx.query('ROLLBACK');
             throw error;
+        } finally {
+            tx.release();
         }
 
     } catch (error) {
@@ -1502,7 +1444,7 @@ app.get('/api/produtos/favoritos', async (req, res) => {
             ...produto,
             preco_custo: parseFloat(produto.preco_custo),
             preco_venda: parseFloat(produto.preco_venda),
-            preco_fiado: parseFloat(produto.preco_fiado),
+            preco_fiado: parseFloat(produto.preco_venda),
             is_favorito: true
         }));
 
@@ -1696,11 +1638,16 @@ app.delete('/api/vendas/:id', async (req, res) => {
         try {
             await client.query('BEGIN');
             
-            // Excluir itens da venda primeiro
-            await client.query('DELETE FROM itens_venda WHERE venda_id = $1', [id]);
-            
-            // Excluir a venda
-            await client.query('DELETE FROM vendas WHERE id = $1', [id]);
+            // Se o cliente já pagou parte, guarda o que foi recebido e só zera o saldo
+            const pagos = await client.query('SELECT COUNT(*)::int AS n FROM pagamentos_fiado WHERE venda_id = $1', [id]);
+            if (pagos.rows[0].n > 0) {
+                await client.query(`UPDATE vendas SET total = 0, pago = true, data_pagamento = CURRENT_TIMESTAMP WHERE id = $1`, [id]);
+            } else {
+                // Excluir itens da venda primeiro
+                await client.query('DELETE FROM itens_venda WHERE venda_id = $1', [id]);
+                // Excluir a venda
+                await client.query('DELETE FROM vendas WHERE id = $1', [id]);
+            }
             
             await client.query('COMMIT');
             
@@ -1765,16 +1712,19 @@ app.post('/api/fiados/:clienteId/clear', async (req, res) => {
             // Excluir itens das vendas primeiro
             const vendaIds = dividas.rows.map(d => d.id);
             if (vendaIds.length > 0) {
+                // Vendas que já tiveram pagamento parcial: mantém o que foi recebido e zera o saldo
+                await client.query(`
+                    UPDATE vendas SET total = 0, pago = true, data_pagamento = CURRENT_TIMESTAMP
+                     WHERE id = ANY($1) AND EXISTS (SELECT 1 FROM pagamentos_fiado pf WHERE pf.venda_id = vendas.id)`,
+                    [vendaIds]);
+                const semPagamento = `id = ANY($1) AND pago = false`;
                 await client.query(
-                    `DELETE FROM itens_venda WHERE venda_id = ANY($1)`, 
+                    `DELETE FROM itens_venda WHERE venda_id IN (SELECT id FROM vendas WHERE ${semPagamento})`, 
                     [vendaIds]
                 );
                 
                 // Excluir as vendas
-                await client.query(
-                    `DELETE FROM vendas WHERE cliente_id = $1 AND is_fiado = true AND pago = false`, 
-                    [clienteId]
-                );
+                await client.query(`DELETE FROM vendas WHERE ${semPagamento}`, [vendaIds]);
             }
             
             await client.query('COMMIT');
@@ -1803,6 +1753,9 @@ app.post('/api/fiados/:clienteId/clear', async (req, res) => {
         res.status(500).json({ error: 'Erro ao cancelar dívidas do cliente' });
     }
 });
+
+// Rotas financeiras: relatório, despesas, despesas fixas, cancelar venda
+registerFinanceRoutes(app, db, cache);
 
 // Health check endpoint
 app.get('/api/health', (req, res) => {
