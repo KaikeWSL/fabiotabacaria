@@ -6,6 +6,7 @@ import dotenv from 'dotenv';
 import Database from './database.js';
 import { ensureFinanceSchema, registerFinanceRoutes, LOCAL } from './financeiro.js';
 import { ensureComandasSchema, registerComandasRoutes } from './comandas.js';
+import { ensureNotificacoesSchema, registerNotificacoesRoutes } from './notificacoes.js';
 
 // Configurar timezone do Node.js para Brasília
 process.env.TZ = 'America/Sao_Paulo';
@@ -104,6 +105,7 @@ async function initializeDatabase() {
             console.log('✅ Banco conectado com sucesso');
             await ensureFinanceSchema(db);
             await ensureComandasSchema(db);
+            await ensureNotificacoesSchema(db);
             return;
         } catch (error) {
             retries--;
@@ -364,21 +366,21 @@ app.get('/api/charts/sales-period', async (req, res) => {
         const query = `
             WITH date_series AS (
                 SELECT generate_series(
-                    CURRENT_DATE - INTERVAL '${parseInt(days) - 1} days',
-                    CURRENT_DATE,
+                    (now() AT TIME ZONE 'America/Sao_Paulo')::date - INTERVAL '${parseInt(days) - 1} days',
+                    (now() AT TIME ZONE 'America/Sao_Paulo')::date,
                     '1 day'
                 )::date AS date
             ),
             daily_sales AS (
                 SELECT 
-                    DATE(data_venda) as date,
-                    SUM(total) as total_vendas,
-                    SUM(CASE WHEN is_fiado = false THEN total ELSE 0 END) as vendas_vista,
-                    SUM(CASE WHEN is_fiado = true THEN total ELSE 0 END) as vendas_fiado,
+                    (${LOCAL('data_venda')})::date as date,
+                    SUM(COALESCE(total_original, total)) as total_vendas,
+                    SUM(CASE WHEN is_fiado = false THEN COALESCE(total_original, total) ELSE 0 END) as vendas_vista,
+                    SUM(CASE WHEN is_fiado = true THEN COALESCE(total_original, total) ELSE 0 END) as vendas_fiado,
                     COUNT(*) as num_vendas
                 FROM vendas 
-                WHERE data_venda >= CURRENT_DATE - INTERVAL '${parseInt(days) - 1} days'
-                GROUP BY DATE(data_venda)
+                WHERE ${LOCAL('data_venda')} >= (now() AT TIME ZONE 'America/Sao_Paulo')::date - INTERVAL '${parseInt(days) - 1} days'
+                GROUP BY 1
             )
             SELECT 
                 ds.date,
@@ -585,6 +587,10 @@ app.put('/api/clientes/:id', async (req, res) => {
     }
 });
 
+// Data/hora no horário de Brasília com fuso explícito (ex.: 2026-11-30T11:05:00-03:00).
+// O banco (Neon) grava em UTC; sem isso o Node lia como se fosse Brasília e a hora ficava 3h adiantada.
+const ISO_BR = (col) => `to_char(${LOCAL(col)}, 'YYYY-MM-DD"T"HH24:MI:SS') || '-03:00'`;
+
 // Vendas (grava custo de cada item, valor original e forma de pagamento)
 const FORMAS_PAGAMENTO = ['dinheiro', 'pix', 'cartao', 'fiado'];
 
@@ -733,7 +739,7 @@ app.get('/api/vendas/historico', async (req, res) => {
                 COALESCE(v.total_original, v.total) AS total_original,
                 v.is_fiado,
                 v.pago,
-                v.data_venda,
+                ${ISO_BR('v.data_venda')} AS data_venda,
                 to_char(${DL}, 'YYYY-MM-DD"T"HH24:MI:SS') AS data_local,
                 COALESCE(v.forma_pagamento, CASE WHEN v.is_fiado THEN 'fiado' ELSE 'dinheiro' END) AS forma_pagamento,
                 COALESCE(c.nome, 'Balcão') AS cliente_nome,
@@ -755,7 +761,7 @@ app.get('/api/vendas/historico', async (req, res) => {
             LEFT JOIN produtos p ON iv.produto_id = p.id
             WHERE ${conds.join(' AND ')}
             GROUP BY v.id, c.nome
-            ORDER BY v.data_venda DESC
+            ORDER BY v.id DESC
             LIMIT 1000
         `;
         
@@ -813,7 +819,7 @@ app.get('/api/fiados/cliente/:id', async (req, res) => {
         // Query otimizada com JOIN
         const result = await db.query(`
             SELECT 
-                v.id, v.data_venda, v.total, v.pago, c.nome as cliente_nome, v.cliente_id,
+                v.id, ${ISO_BR('v.data_venda')} AS data_venda_br, v.data_venda, v.total, v.pago, c.nome as cliente_nome, v.cliente_id,
                 json_agg(
                     json_build_object(
                         'quantidade', iv.quantidade,
@@ -832,7 +838,7 @@ app.get('/api/fiados/cliente/:id', async (req, res) => {
 
         const vendasDetalhadas = result.rows.map(venda => ({
             id: venda.id,
-            data_venda: venda.data_venda.toISOString(),
+            data_venda: venda.data_venda_br,
             total: parseFloat(venda.total),
             pago: venda.pago,
             cliente_nome: venda.cliente_nome,
@@ -1760,6 +1766,8 @@ app.post('/api/fiados/:clienteId/clear', async (req, res) => {
 registerFinanceRoutes(app, db, cache);
 // Comandas (conta aberta do dia)
 registerComandasRoutes(app, db, cache);
+// Notificações e insights
+registerNotificacoesRoutes(app, db);
 
 // Health check endpoint
 app.get('/api/health', (req, res) => {
