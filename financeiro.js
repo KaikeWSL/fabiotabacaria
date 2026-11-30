@@ -418,6 +418,16 @@ export function registerFinanceRoutes(app, db, cache) {
                       AND data < (now() AT TIME ZONE 'America/Sao_Paulo')::date) AS despesas_vencidas
             `);
             const g = geral.rows[0];
+            let comandas = { abertas: 0, total: 0, antigas: 0 };
+            try {
+                const cr = await db.query(`
+                    SELECT COUNT(DISTINCT c.id) AS abertas,
+                           COALESCE(SUM(ci.quantidade * ci.preco_unitario), 0) AS total,
+                           COUNT(DISTINCT c.id) FILTER (WHERE ${LOCAL('c.aberta_em')}::date < (now() AT TIME ZONE 'America/Sao_Paulo')::date) AS antigas
+                      FROM comandas c LEFT JOIN comanda_itens ci ON ci.comanda_id = c.id
+                     WHERE c.status = 'aberta'`);
+                comandas = { abertas: parseInt(cr.rows[0].abertas) || 0, total: r2(n(cr.rows[0].total)), antigas: parseInt(cr.rows[0].antigas) || 0 };
+            } catch (e) { /* tabela ainda não existe */ }
 
             res.json({
                 periodo: { inicio, fim },
@@ -428,7 +438,8 @@ export function registerFinanceRoutes(app, db, cache) {
                     clientes_devendo: parseInt(g.clientes_devendo) || 0,
                     estoque_baixo: parseInt(g.estoque_baixo) || 0,
                     valor_estoque: r2(n(g.valor_estoque)),
-                    despesas_vencidas: parseInt(g.despesas_vencidas) || 0
+                    despesas_vencidas: parseInt(g.despesas_vencidas) || 0,
+                    comandas
                 }
             });
         } catch (error) {

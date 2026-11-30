@@ -5,6 +5,7 @@ import { fileURLToPath } from 'url';
 import dotenv from 'dotenv';
 import Database from './database.js';
 import { ensureFinanceSchema, registerFinanceRoutes, LOCAL } from './financeiro.js';
+import { ensureComandasSchema, registerComandasRoutes } from './comandas.js';
 
 // Configurar timezone do Node.js para Brasília
 process.env.TZ = 'America/Sao_Paulo';
@@ -102,6 +103,7 @@ async function initializeDatabase() {
             await db.connect();
             console.log('✅ Banco conectado com sucesso');
             await ensureFinanceSchema(db);
+            await ensureComandasSchema(db);
             return;
         } catch (error) {
             retries--;
@@ -1756,6 +1758,8 @@ app.post('/api/fiados/:clienteId/clear', async (req, res) => {
 
 // Rotas financeiras: relatório, despesas, despesas fixas, cancelar venda
 registerFinanceRoutes(app, db, cache);
+// Comandas (conta aberta do dia)
+registerComandasRoutes(app, db, cache);
 
 // Health check endpoint
 app.get('/api/health', (req, res) => {
